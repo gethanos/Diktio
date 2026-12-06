@@ -1571,7 +1571,7 @@ updateDeviceConfig(device) {
         subnet: subnetInput?.value?.trim() || device.subnetMask,
         gateway: gatewayInput ? gatewayInput.value.trim() : device.gateway,
         dns: dnsInput ? dnsInput.value.trim() : device.dns?.[0],
-        domainName: domainInput?.value?.trim() || device.domainName
+        domainName: domainInput ? domainInput.value.trim() : device.domainName
     };
     
     try {

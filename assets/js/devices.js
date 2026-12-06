@@ -490,6 +490,17 @@ makeDeviceDraggable(deviceEl, device) {
         }
         if (configData.lan2Enabled !== undefined) next.lan2.enabled = configData.lan2Enabled;
 
+        // Validate the stored structure of every interface, including inactive ones.
+        // Inactive interfaces may have no address, but must retain valid IP/mask values.
+        for (const [name, iface] of Object.entries(next)) {
+            if (iface.ip !== 'N/A' && !isValidIP(iface.ip)) {
+                throw new Error(`${name.toUpperCase()}: μη έγκυρη IP (${iface.ip})`);
+            }
+            if (!isValidSubnetMask(iface.subnetMask)) {
+                throw new Error(`${name.toUpperCase()}: μη έγκυρη μάσκα (${iface.subnetMask})`);
+            }
+        }
+
         const active = Object.entries(next).filter(([name, iface]) =>
             iface.ip && iface.ip !== 'N/A' && !(name === 'lan2' && iface.enabled === false));
 
@@ -540,7 +551,11 @@ updateStandardDeviceConfig(device, configData) {
                 gateway: gateway || '0.0.0.0',
                 dns: dns === undefined ? device.dns : (dns && dns !== '0.0.0.0' ? [dns] : [])
             };
-            const domain = domainName?.trim();
+            const previousDomain = device.domainName;
+            const previousIP = device.ip;
+            const domain = domainName === undefined
+                ? (previousDomain ?? '')
+                : String(domainName).trim();
             const error = this.validateInterfaceConfig(device.name, { ...next, dns: next.dns?.[0] }) ??
                 (domain && !isValidHostname(domain) ? `Μη έγκυρο domain name: ${domain} (γράμματα, ψηφία, '-' και '.')` : null);
             if (error) throw new Error(error);
@@ -550,10 +565,18 @@ updateStandardDeviceConfig(device, configData) {
                 ipLabel.textContent = device.ip;
                 ipLabel.className = 'device-ip';
             }
+
+            // Remove the previous device record when renamed or cleared.
+            // Preserve it if another action has reassigned that name to another IP.
+            if (previousDomain && previousDomain !== domain &&
+                window.dnsManager?.globalDnsRecords[previousDomain] === previousIP) {
+                window.dnsManager.removeDNSRecord(previousDomain);
+            }
+
             if (domain) {
                 window.dnsManager?.addDNSRecord(domain, device.ip);
-                device.domainName = domain;
             }
+            device.domainName = domain || null;
         }
 
         window.connectionManager?.updateAllConnections(this.devices);
