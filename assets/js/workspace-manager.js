@@ -349,15 +349,91 @@ class WorkspaceManager {
 
         const warnings = [];
         const connectionIds = new Set();
-        const connections = (data.connections || []).filter(conn => {
-            if (!conn || typeof conn.id !== 'string' || !/^[\w.-]{1,64}$/.test(conn.id) || connectionIds.has(conn.id)) {
+        const connectionPairs = new Set();
+        const endpointCounts = new Map();
+        const usedPorts = new Map();
+        const deviceById = new Map(normalized.map(device => [device.id, device]));
+
+        if (data.connections !== undefined && !Array.isArray(data.connections)) {
+            throw new Error('Μη έγκυρο αρχείο: οι συνδέσεις πρέπει να είναι πίνακας');
+        }
+
+        const connections = (data.connections || []).flatMap(conn => {
+            if (!conn || typeof conn.id !== 'string' ||
+                !/^[\w.-]{1,64}$/.test(conn.id) || connectionIds.has(conn.id)) {
                 throw new Error('Μη έγκυρο αρχείο: σύνδεση με άκυρο ή διπλότυπο id');
             }
             connectionIds.add(conn.id);
-            if (ids.has(conn.device1Id) && ids.has(conn.device2Id)) return true;
-            warnings.push(`Η σύνδεση ${conn.id} αναφέρεται σε συσκευή που δεν υπάρχει και παραλείφθηκε`);
-            return false;
-        }).map(conn => ({ ...conn, interface1: this.normalizePort(conn.interface1), interface2: this.normalizePort(conn.interface2) }));
+
+            const device1 = deviceById.get(conn.device1Id);
+            const device2 = deviceById.get(conn.device2Id);
+            if (!device1 || !device2) {
+                warnings.push(`Η σύνδεση ${conn.id} αναφέρεται σε συσκευή που δεν υπάρχει και παραλείφθηκε`);
+                return [];
+            }
+            if (device1.id === device2.id) {
+                throw new Error(`Μη έγκυρο αρχείο: η σύνδεση ${conn.id} συνδέει μια συσκευή με τον εαυτό της`);
+            }
+
+            const pairKey = [device1.id, device2.id].sort().join('|');
+            if (connectionPairs.has(pairKey)) {
+                throw new Error(`Μη έγκυρο αρχείο: διπλή σύνδεση μεταξύ ${device1.name} και ${device2.name}`);
+            }
+            connectionPairs.add(pairKey);
+
+            for (const device of [device1, device2]) {
+                const count = (endpointCounts.get(device.id) || 0) + 1;
+                const limit = device.type === 'switch' ? Infinity
+                    : device.type === 'router' ? 3
+                    : device.type === 'firewall' ? 2
+                    : 1;
+                if (count > limit) {
+                    throw new Error(`Μη έγκυρο αρχείο: η συσκευή ${device.name} έχει περισσότερες συνδέσεις από όσες επιτρέπονται`);
+                }
+                endpointCounts.set(device.id, count);
+            }
+
+            const normalizedConnection = {
+                ...conn,
+                interface1: this.normalizePort(conn.interface1),
+                interface2: this.normalizePort(conn.interface2)
+            };
+
+            for (const [index, device] of [device1, device2].entries()) {
+                const field = `interface${index + 1}`;
+                const allowedPorts = device.type === 'router'
+                    ? ['wan', 'lan', 'lan2']
+                    : device.type === 'firewall' ? ['inside', 'outside'] : null;
+                const connectionPort = normalizedConnection[field];
+                const storedPort = device.connectionInterfaces?.[conn.id];
+
+                if (connectionPort && storedPort && connectionPort !== storedPort) {
+                    throw new Error(`Μη έγκυρο αρχείο: ασυμφωνία θύρας στη σύνδεση ${conn.id} (${device.name})`);
+                }
+                const port = connectionPort || storedPort;
+                if (port && !allowedPorts) {
+                    throw new Error(`Μη έγκυρο αρχείο: η συσκευή ${device.name} δεν υποστηρίζει θύρα ${port}`);
+                }
+                if (port && !allowedPorts.includes(port)) {
+                    throw new Error(`Μη έγκυρο αρχείο: άγνωστη θύρα ${port} στη συσκευή ${device.name}`);
+                }
+                if (device.type === 'router' && port === 'lan2' && device.interfaces.lan2?.enabled === false) {
+                    throw new Error(`Μη έγκυρο αρχείο: η θύρα LAN2 του ${device.name} είναι ανενεργή`);
+                }
+                if (port) {
+                    let portsForDevice = usedPorts.get(device.id);
+                    if (!portsForDevice) {
+                        portsForDevice = new Set();
+                        usedPorts.set(device.id, portsForDevice);
+                    }
+                    if (portsForDevice.has(port)) {
+                        throw new Error(`Μη έγκυρο αρχείο: η θύρα ${port} του ${device.name} χρησιμοποιείται περισσότερες από μία φορές`);
+                    }
+                    portsForDevice.add(port);
+                }
+            }
+            return [normalizedConnection];
+        });
 
         const validIds = new Set(connections.map(conn => conn.id));
         const devices = normalized.map(device => ({
