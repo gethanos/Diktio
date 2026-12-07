@@ -387,6 +387,11 @@ makeDeviceDraggable(deviceEl, device) {
     
     // Αφαίρεση συσκευής
     removeDevice(device) {
+        if (!device || !this.devices.includes(device)) return null;
+
+        // DNS ownership is part of the device lifecycle, not the UI delete handler.
+        window.dnsManager?.removeDeviceRecords(device);
+
         // Αφαίρεση όλων των συνδέσεων της συσκευής
         const connectionsToRemove = [...device.connections];
         connectionsToRemove.forEach(connId => {
@@ -539,6 +544,10 @@ updateStandardDeviceConfig(device, configData) {
         const ipLabel = device.element?.querySelector('.device-ip');
 
         if (device.type === 'switch' && (!ip || ip === 'N/A')) {
+            if (String(domainName ?? '').trim()) {
+                throw new Error('Η συσκευή πρέπει να έχει έγκυρη διεύθυνση IP για domain name');
+            }
+            window.dnsManager?.setDeviceDomain(device, '');
             Object.assign(device, { ip: 'N/A', subnetMask: '255.255.255.0', gateway: '0.0.0.0', dns: [] });
             if (ipLabel) {
                 ipLabel.innerHTML = '<span class="no-ip">Χωρίς IP</span>';
@@ -551,32 +560,33 @@ updateStandardDeviceConfig(device, configData) {
                 gateway: gateway || '0.0.0.0',
                 dns: dns === undefined ? device.dns : (dns && dns !== '0.0.0.0' ? [dns] : [])
             };
-            const previousDomain = device.domainName;
-            const previousIP = device.ip;
             const domain = domainName === undefined
-                ? (previousDomain ?? '')
+                ? (device.domainName ?? '')
                 : String(domainName).trim();
             const error = this.validateInterfaceConfig(device.name, { ...next, dns: next.dns?.[0] }) ??
                 (domain && !isValidHostname(domain) ? `Μη έγκυρο domain name: ${domain} (γράμματα, ψηφία, '-' και '.')` : null);
             if (error) throw new Error(error);
+
+            // Validate/claim the DNS name before mutating the device configuration.
+            // setDeviceDomain performs collision checks and updates caches atomically.
+            if (window.dnsManager) {
+                const originalIP = device.ip;
+                device.ip = next.ip;
+                try {
+                    window.dnsManager.setDeviceDomain(device, domain);
+                } catch (error) {
+                    device.ip = originalIP;
+                    throw error;
+                }
+            } else {
+                device.domainName = domain || null;
+            }
 
             Object.assign(device, next);
             if (ipLabel) {
                 ipLabel.textContent = device.ip;
                 ipLabel.className = 'device-ip';
             }
-
-            // Remove the previous device record when renamed or cleared.
-            // Preserve it if another action has reassigned that name to another IP.
-            if (previousDomain && previousDomain !== domain &&
-                window.dnsManager?.globalDnsRecords[previousDomain] === previousIP) {
-                window.dnsManager.removeDNSRecord(previousDomain);
-            }
-
-            if (domain) {
-                window.dnsManager?.addDNSRecord(domain, device.ip);
-            }
-            device.domainName = domain || null;
         }
 
         window.connectionManager?.updateAllConnections(this.devices);

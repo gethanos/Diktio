@@ -347,6 +347,24 @@ class WorkspaceManager {
         const dnsError = dnsManager.validateRecords(data.dnsRecords);
         if (dnsError) throw new Error(`Μη έγκυρο αρχείο: ${dnsError}`);
 
+        // Domain ownership is reconstructed from each device's domainName for legacy
+        // workspaces too. Reject ambiguous owners or records pointing elsewhere.
+        const domainOwners = new Map();
+        const dnsRecords = data.dnsRecords || {};
+        for (const device of normalized) {
+            const domain = String(device.domainName ?? '').trim();
+            if (!domain) continue;
+            const key = domain.toLowerCase();
+            if (domainOwners.has(key)) {
+                throw new Error(`Μη έγκυρο αρχείο: το domain ${domain} ανήκει σε περισσότερες από μία συσκευές`);
+            }
+            domainOwners.set(key, device);
+            const existing = Object.keys(dnsRecords).find(name => name.toLowerCase() === key);
+            if (existing && dnsRecords[existing] !== device.ip) {
+                throw new Error(`Μη έγκυρο αρχείο: το domain ${domain} δεν αντιστοιχεί στην IP της συσκευής ${device.name}`);
+            }
+        }
+
         const warnings = [];
         const connectionIds = new Set();
         const connectionPairs = new Set();
@@ -477,6 +495,7 @@ class WorkspaceManager {
         data.devices.forEach(d => this.restoreDevice(d));
         this.simpleRestoreConnections(data);
         Object.assign(dnsManager.globalDnsRecords, data.dnsRecords || {});
+        dnsManager.restoreDeviceDomainOwnership(deviceManager.devices);
 
         connectionManager.updateAllConnections(deviceManager.devices);
         this.closePropertiesPanel();
