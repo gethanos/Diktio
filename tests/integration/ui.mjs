@@ -115,7 +115,88 @@ await open(dns); await tick(150);
 d.querySelector('.dns-record-delete-btn[data-domain="test.local"]').click(); await tick(100);
 check('DNS record delete button removes the record', undefined, w.dnsManager.globalDnsRecords['test.local']);
 
-// 8. Μοντέλα από το μενού
+// 8. DNS ownership follows device configuration, workspace restore and deletion.
+{
+  const dnsManager = w.dnsManager;
+  const cacheClient = dm.devices.find(device => device.type === 'computer');
+  const createServer = ip => {
+    const device = dm.addDevice('server', '#3498db', 800, 300, ui.workspace);
+    Object.assign(device, { ip, subnetMask: '255.255.255.0', gateway: '0.0.0.0', dns: [] });
+    return device;
+  };
+
+  const removed = createServer('192.168.1.40');
+  dnsManager.setDeviceDomain(removed, 'owned-delete.lab.local');
+  dnsManager.remember(cacheClient, 'owned-delete.lab.local', removed.ip);
+  check('DNS ownership: device deletion removes its record', true, Boolean(dm.removeDevice(removed)) &&
+    !Object.hasOwn(dnsManager.globalDnsRecords, 'owned-delete.lab.local'));
+  check('DNS ownership: deletion clears device domain and cached answers', null, removed.domainName);
+  check('DNS ownership: deletion invalidates cached name', null, dnsManager.cachedAnswer(cacheClient, 'owned-delete.lab.local'));
+
+  dnsManager.addDNSRecord('manual-preserve.lab.local', '192.168.1.50');
+  const manual = createServer('192.168.1.50');
+  dnsManager.setDeviceDomain(manual, 'manual-preserve.lab.local');
+  dm.removeDevice(manual);
+  check('DNS ownership: removing a device preserves a pre-existing manual record', '192.168.1.50',
+    dnsManager.globalDnsRecords['manual-preserve.lab.local']);
+
+  const renamed = createServer('192.168.1.60');
+  dnsManager.setDeviceDomain(renamed, 'old-name.lab.local');
+  dnsManager.remember(cacheClient, 'old-name.lab.local', '192.168.1.60');
+  const update = dm.updateDeviceConfig(renamed, {
+    ip: '192.168.1.61', subnet: '255.255.255.0', gateway: '0.0.0.0', dns: '0.0.0.0',
+    domainName: 'new-name.lab.local'
+  });
+  check('DNS ownership: config update renames domain and updates IP', true, update.success &&
+    !Object.hasOwn(dnsManager.globalDnsRecords, 'old-name.lab.local') &&
+    dnsManager.globalDnsRecords['new-name.lab.local'] === '192.168.1.61');
+  check('DNS ownership: rename invalidates previous cache', null, dnsManager.cachedAnswer(cacheClient, 'old-name.lab.local'));
+  dm.removeDevice(renamed);
+  check('DNS ownership: renamed record is removed with its device', false,
+    Object.hasOwn(dnsManager.globalDnsRecords, 'new-name.lab.local'));
+
+  dnsManager.addDNSRecord('collision.lab.local', '192.168.1.70');
+  const collision = createServer('192.168.1.71');
+  let collisionRejected = false;
+  try { dnsManager.setDeviceDomain(collision, 'collision.lab.local'); } catch { collisionRejected = true; }
+  check('DNS ownership: conflicting manual record is not overwritten', true, collisionRejected &&
+    dnsManager.globalDnsRecords['collision.lab.local'] === '192.168.1.70' && collision.domainName === null);
+  dm.removeDevice(collision);
+
+  const restored = createServer('192.168.1.80');
+  restored.domainName = 'restored.lab.local';
+  dnsManager.globalDnsRecords['restored.lab.local'] = restored.ip;
+  dnsManager.restoreDeviceDomainOwnership(dm.devices);
+  dm.removeDevice(restored);
+  check('DNS ownership: legacy workspace domain is owned after restore', false,
+    Object.hasOwn(dnsManager.globalDnsRecords, 'restored.lab.local'));
+
+  const manuallyDeleted = createServer('192.168.1.90');
+  dnsManager.setDeviceDomain(manuallyDeleted, 'manual-delete.lab.local');
+  dnsManager.removeDNSRecord('manual-delete.lab.local');
+  check('DNS ownership: manual DNS deletion clears device association', null, manuallyDeleted.domainName);
+  dm.removeDevice(manuallyDeleted);
+
+  const validationA = createServer('192.168.1.91');
+  const validationB = createServer('192.168.1.92');
+  validationA.domainName = validationB.domainName = 'duplicate-owner.lab.local';
+  const duplicateWorkspace = w.workspaceManager.exportWorkspace();
+  duplicateWorkspace.dnsRecords['duplicate-owner.lab.local'] = validationA.ip;
+  let duplicateRejected = false;
+  try { w.workspaceManager.validateWorkspace(duplicateWorkspace); } catch { duplicateRejected = true; }
+  check('Workspace validation: duplicate device domain ownership is rejected', true, duplicateRejected);
+  validationB.domainName = null;
+  const mismatchedWorkspace = w.workspaceManager.exportWorkspace();
+  mismatchedWorkspace.dnsRecords['duplicate-owner.lab.local'] = '192.168.1.99';
+  let mismatchRejected = false;
+  try { w.workspaceManager.validateWorkspace(mismatchedWorkspace); } catch { mismatchRejected = true; }
+  check('Workspace validation: device/DNS IP mismatch is rejected', true, mismatchRejected);
+  dnsManager.removeDNSRecord('duplicate-owner.lab.local');
+  dm.removeDevice(validationA);
+  dm.removeDevice(validationB);
+}
+
+// 9. Μοντέλα από το μενού
 click('loadModelBtn'); await tick(300);
 const models = new Set([...d.querySelectorAll('.model-item[data-file]')].map(item => item.dataset.file));
 const catalogue = JSON.parse(fs.readFileSync(path.join(dir, 'data/models/list.json'), 'utf8'));

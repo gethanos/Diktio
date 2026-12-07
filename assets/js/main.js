@@ -198,8 +198,7 @@ class NetworkSimulator {
     }
     
     assignDomain(device, domain) {
-        device.domainName = domain;
-        this.dnsManager.globalDnsRecords[domain] = device.ip;
+        return this.dnsManager.setDeviceDomain(device, domain);
     }
     
 // Στο simulator.createDemoConnections() (περίπου γραμμή 180):

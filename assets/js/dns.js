@@ -27,6 +27,8 @@ import { isValidIP, isValidHostname } from './network-core.js';
 class DNSManager {
     constructor() {
         this.globalDnsRecords = {};
+        // Canonical domain -> { device, assignedIP, previousExists, previousIP, domain }
+        this.deviceDomainOwners = new Map();
         this.initialDnsRecords = {
             'google.com': '8.8.8.8',
             'facebook.com': '31.13.71.36',
@@ -39,6 +41,7 @@ class DNSManager {
     
     // Φόρτωση DNS records
     loadDNSRecords() {
+        this.deviceDomainOwners.clear();
         this.globalDnsRecords = { ...this.initialDnsRecords };
         
         // Προσθήκη προκαθορισμένων records
@@ -89,18 +92,19 @@ class DNSManager {
     
     // Απάντηση του DNS server (DNS server ή router που προωθεί DNS): μόνο από τα records του
     answer(dnsServerDevice, domain) {
-        return this.canResolveDNS(dnsServerDevice) ? this.globalDnsRecords[domain] ?? null : null;
+        const recordDomain = this.findDomain(domain);
+        return this.canResolveDNS(dnsServerDevice) && recordDomain ? this.globalDnsRecords[recordDomain] : null;
     }
     
     // Η συσκευή κρατά την απάντηση στην τοπική cache της
     remember(device, domain, ip) {
         device.dnsCache ??= {};
-        device.dnsCache[domain] = ip;
+        device.dnsCache[this.domainKey(domain)] = ip;
     }
     
     // Απάντηση από την τοπική cache της συσκευής, χωρίς query στο δίκτυο
     cachedAnswer(device, domain) {
-        const ip = device.dnsCache?.[domain];
+        const ip = device.dnsCache?.[this.domainKey(domain)];
         return ip ? { ip, source: 'cache', dnsServer: null } : null;
     }
     
@@ -108,10 +112,122 @@ class DNSManager {
     // Στο πραγματικό δίκτυο αυτό γίνεται όταν λήξει το TTL· η προσομοίωση δεν έχει χρόνο.
     forgetCachedName(domain) {
         (window.deviceManager?.devices ?? []).forEach(device => {
-            if (device.dnsCache) delete device.dnsCache[domain];
+            if (device.dnsCache) {
+                const key = this.domainKey(domain);
+                Object.keys(device.dnsCache).forEach(name => {
+                    if (this.domainKey(name) === key) delete device.dnsCache[name];
+                });
+            }
         });
     }
     
+    // DNS names are case-insensitive; retain the original spelling for display.
+    domainKey(domain) {
+        return String(domain).toLowerCase();
+    }
+
+    findDomain(domain) {
+        const key = this.domainKey(domain);
+        return Object.keys(this.globalDnsRecords).find(name => this.domainKey(name) === key) ?? null;
+    }
+
+    ownedDomains(device) {
+        return [...this.deviceDomainOwners.entries()]
+            .filter(([, ownership]) => ownership.device === device);
+    }
+
+    releaseDeviceDomain(device, { restorePrevious = true } = {}) {
+        for (const [key, ownership] of this.ownedDomains(device)) {
+            this.deviceDomainOwners.delete(key);
+            const currentDomain = this.findDomain(ownership.domain);
+            if (currentDomain && this.globalDnsRecords[currentDomain] === ownership.assignedIP) {
+                delete this.globalDnsRecords[currentDomain];
+            }
+            if (restorePrevious && ownership.previousExists) {
+                this.globalDnsRecords[ownership.domain] = ownership.previousIP;
+            }
+            this.forgetCachedName(ownership.domain);
+        }
+        device.domainName = null;
+    }
+
+    // Atomically assign, rename, or clear a device-owned DNS record.
+    setDeviceDomain(device, domainName) {
+        if (!device) throw new Error('Δεν έχει επιλεγεί συσκευή');
+        const domain = String(domainName ?? '').trim();
+        if (domain && !isValidHostname(domain)) {
+            throw new Error(`Μη έγκυρο όνομα domain: ${domain} (γράμματα, ψηφία, '-' και '.', π.χ. www.lab.local)`);
+        }
+        if (domain && !isValidIP(device.ip)) {
+            throw new Error('Η συσκευή πρέπει να έχει έγκυρη διεύθυνση IP');
+        }
+
+        const key = domain ? this.domainKey(domain) : null;
+        const owner = key ? this.deviceDomainOwners.get(key) : null;
+        if (owner && owner.device !== device) {
+            throw new Error(`Το domain ${domain} ανήκει ήδη σε άλλη συσκευή`);
+        }
+
+        const existingDomain = domain ? this.findDomain(domain) : null;
+        const existingIP = existingDomain ? this.globalDnsRecords[existingDomain] : undefined;
+        const currentOwnership = key ? this.deviceDomainOwners.get(key) : null;
+        if (existingDomain && !currentOwnership && existingIP !== device.ip) {
+            throw new Error(`Το domain ${domain} υπάρχει ήδη με διαφορετική IP (${existingIP})`);
+        }
+
+        // Validation is complete. Release old ownership only after the new value is safe.
+        const previousExists = currentOwnership?.previousExists ?? (Boolean(existingDomain) && !currentOwnership);
+        const previousIP = currentOwnership?.previousIP ?? (previousExists ? existingIP : undefined);
+        this.releaseDeviceDomain(device);
+        if (!domain) return null;
+        this.globalDnsRecords[existingDomain ?? domain] = device.ip;
+        this.deviceDomainOwners.set(key, {
+            device,
+            domain: existingDomain ?? domain,
+            previousExists,
+            previousIP,
+            assignedIP: device.ip
+        });
+        device.domainName = existingDomain ?? domain;
+        this.forgetCachedName(domain);
+        return { domain: device.domainName, ip: device.ip };
+    }
+
+    // Remove only records owned by this device; restore any pre-existing manual record.
+    removeDeviceRecords(device) {
+        if (!device) return false;
+        const hadDomain = this.ownedDomains(device).length > 0 || Boolean(device.domainName);
+        this.releaseDeviceDomain(device);
+        return hadDomain;
+    }
+
+    // Rebuild ownership when loading both current and legacy workspace files.
+    restoreDeviceDomainOwnership(devices) {
+        this.deviceDomainOwners.clear();
+        const seen = new Set();
+        for (const device of devices) {
+            const domain = String(device.domainName ?? '').trim();
+            if (!domain) continue;
+            const key = this.domainKey(domain);
+            if (seen.has(key)) throw new Error(`Το domain ${domain} έχει ανατεθεί σε περισσότερες από μία συσκευές`);
+            seen.add(key);
+            if (!isValidHostname(domain) || !isValidIP(device.ip)) {
+                throw new Error(`Μη έγκυρη ανάθεση domain στη συσκευή ${device.name}`);
+            }
+            const existingDomain = this.findDomain(domain);
+            if (existingDomain && this.globalDnsRecords[existingDomain] !== device.ip) {
+                throw new Error(`Το domain ${domain} έχει διαφορετική IP από τη συσκευή ${device.name}`);
+            }
+            this.globalDnsRecords[existingDomain ?? domain] = device.ip;
+            this.deviceDomainOwners.set(key, {
+                device,
+                domain: existingDomain ?? domain,
+                assignedIP: device.ip
+            });
+            device.domainName = existingDomain ?? domain;
+        }
+    }
+
     // Προσθήκη DNS record
     addDNSRecord(domain, ip, device = null) {
         if (!isValidIP(ip)) {
@@ -125,7 +241,12 @@ class DNSManager {
             throw new Error(`Μη έγκυρο όνομα domain: ${domain} (γράμματα, ψηφία, '-' και '.', π.χ. www.lab.local)`);
         }
         
-        this.globalDnsRecords[domain] = ip;
+        const key = this.domainKey(domain);
+        if (this.deviceDomainOwners.has(key)) {
+            throw new Error(`Το domain ${domain} έχει ανατεθεί σε συσκευή και δεν μπορεί να τροποποιηθεί ως χειροκίνητο record`);
+        }
+        const existingDomain = this.findDomain(domain);
+        this.globalDnsRecords[existingDomain ?? domain] = ip;
         this.forgetCachedName(domain);
         
         // Αν δόθηκε συγκεκριμένη συσκευή DNS, προσθήκη και στα τοπικά records
@@ -145,22 +266,24 @@ class DNSManager {
         return invalid ? `μη έγκυρο DNS record: ${String(invalid[0]).slice(0, 60)}` : null;
     }
 
-    // Αφαίρεση DNS record
+    // Αφαίρεση DNS record. Manual deletion also clears any device association.
     removeDNSRecord(domain, device = null) {
-        if (this.globalDnsRecords[domain]) {
-            delete this.globalDnsRecords[domain];
-            this.forgetCachedName(domain);
-            
-            if (device && device.type === 'dns' && device.dnsRecords && device.dnsRecords[domain]) {
-                delete device.dnsRecords[domain];
-            }
-            
-            return true;
+        const existingDomain = this.findDomain(domain);
+        if (!existingDomain) return false;
+
+        const key = this.domainKey(existingDomain);
+        const ownership = this.deviceDomainOwners.get(key);
+        delete this.globalDnsRecords[existingDomain];
+        this.deviceDomainOwners.delete(key);
+        this.forgetCachedName(existingDomain);
+
+        if (ownership?.device) ownership.device.domainName = null;
+        if (device && device.type === 'dns' && device.dnsRecords) {
+            delete device.dnsRecords[existingDomain];
         }
-        
-        return false;
+        return true;
     }
-    
+
     // Εύρεση όλων των DNS records
     getAllDNSRecords() {
         return { ...this.globalDnsRecords };
@@ -201,6 +324,8 @@ class DNSManager {
     // Καθαρισμός όλων των DNS records
     clearAllDNSRecords() {
         Object.keys(this.globalDnsRecords).forEach(domain => this.forgetCachedName(domain));
+        (window.deviceManager?.devices ?? []).forEach(device => { device.domainName = null; });
+        this.deviceDomainOwners.clear();
         this.globalDnsRecords = {};
         return true;
     }
@@ -239,11 +364,7 @@ class DNSManager {
             throw new Error('Η συσκευή πρέπει να έχει έγκυρη διεύθυνση IP');
         }
         
-        // Πρώτα η εγγραφή στο DNS (ελέγχει το όνομα), μετά η συσκευή
-        this.addDNSRecord(domain, device.ip);
-        device.domainName = domain;
-        
-        return { domain, ip: device.ip };
+        return this.setDeviceDomain(device, domain);
     }
     
     // Βοηθητική συνάρτηση για logging
